@@ -476,6 +476,65 @@ saveRDS(corr_lines, "data/data-gen/corr_lines_rna_ubf.rds")
 ```
 
 
+```{r}
+#| label: rna-ubf-by-time
+
+# Association between UBF and total RNA at each time point separately.
+# Baseline: one UBF sample per participant (paired with mean baseline RNA), so
+# this slope is purely between participants. Week 3: two legs per participant.
+m_corr_t <- brm(rna_z ~ 0 + time + time:ystd + (1 | participant),
+                data = rna_ubf,
+                prior = c(prior(normal(0, 1), class = "b"),
+                          prior(exponential(1), class = "sd"),
+                          prior(exponential(1), class = "sigma")),
+                cores = 4, iter = 4000, seed = 1,
+                file = "fits/04-protein/rna_ubf_corr_time", file_refit = "on_change")
+summary(m_corr_t)
+
+# Slopes per time point: SD change in total RNA per SD of UBF, and the same as
+# % change in total RNA per SD of UBF (comparable to the 14% per SD in Paper III)
+sd_log_rna <- sd(log(rna_ubf$rna_mg))
+
+rna_ubf_slopes <- as_draws_df(m_corr_t) |>
+  as_tibble() |>
+  transmute(pre        = `b_timepre:ystd`,
+            w3         = `b_timew3:ystd`,
+            w3_vs_pre  = w3 - pre) |>
+  pivot_longer(everything(), names_to = "term", values_to = "b") |>
+  summarise(.by = term,
+            sd_per_sd = mean(b),
+            lower95   = quantile(b, 0.025),
+            upper95   = quantile(b, 0.975),
+            p_pos     = mean(b > 0),
+            pct_per_sd       = (exp(mean(b) * sd_log_rna) - 1) * 100,
+            pct_per_sd_lower = (exp(quantile(b, 0.025) * sd_log_rna) - 1) * 100,
+            pct_per_sd_upper = (exp(quantile(b, 0.975) * sd_log_rna) - 1) * 100)
+
+rna_ubf_slopes
+
+# Number of samples and participants per time point
+rna_ubf |> summarise(.by = time, n_samples = n(), n_participants = n_distinct(participant))
+
+saveRDS(rna_ubf_slopes, "data/data-gen/rna_ubf_slopes_by_time.rds")
+```
+
+
+## Results
+
+At the time point Stian asked about, week 3, there's no association.
+
+- Baseline: 0.13 SD per SD (95% CrI −0.11 to 0.36), P(>0) = 86%, so weak evidence of a positive association. That's about 2.6% more total RNA per SD of UBF. 28 participants, one sample each.
+- Week 3: 0.03 SD per SD (−0.20 to 0.25), P(>0) = 60%, so no evidence. That's about 0.6% per SD. 54 samples from 27 participants.
+- Week 3 vs. baseline: −0.10 (−0.38 to 0.17), P(<0) = 76%, so weak evidence that the association was weaker after training.
+
+The pooled estimate the initial analysis (0.08) was an average of a weakly positive baseline and a flat week 3. Splitting by time point shows the week-3 association, after six sessions, is essentially zero. That's a cleaner answer to the question, and it fits the discussion that UBF behaved like a marker of time rather than of training in Paper II. It also sharpens the contrast with the glucose study, where total RNA was 14% higher per SD of UBF after five sessions. Here, at a comparable point in training (six sessions), it was 0.6%. The population difference, the method (trad western blot vs. jess automated) and the total-vs-phosphoryalted argument in the discussion all still apply. Now the difference rests on the comparable time point, not on an average over baseline and training.
+
+Text for the thesis/paper results:
+Total RNA and UBF were not associated after three weeks of training (0.03 SD per SD of UBF, 95% CrI −0.20 to 0.25, P(>0) = 60%), and there was only weak evidence of an association at baseline (0.13 SD per SD, 95% CrI −0.11 to 0.36, P(>0) = 86%; Paper II).
+
+Text to add to the discussion, where it currently says "the association between UBF and total RNA was weak (0.08 SD per SD, 80% probability of positive association)", change it to the week-3 estimate, which is now the relevant comparison with Paper III:
+
+…the association between UBF and total RNA was absent after three weeks of training (0.03 SD per SD, P(>0) = 60%), compared with 14% higher total RNA per SD of UBF after five sessions in Paper III.
 
 
 
