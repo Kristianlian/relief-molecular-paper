@@ -491,6 +491,11 @@ m_corr_t <- brm(rna_z ~ 0 + time + time:ystd + (1 | participant),
                 file = "fits/04-protein/rna_ubf_corr_time", file_refit = "on_change")
 summary(m_corr_t)
 
+corr_lines <- predictions(m_corr_t, newdata = nd, re_formula = NA) |>
+  as_tibble() |>
+  mutate(rna_mg = exp(estimate * s + mu))
+saveRDS(corr_lines, "data/data-gen/corr_lines_rna_ubf.rds")
+
 # Slopes per time point: SD change in total RNA per SD of UBF, and the same as
 # % change in total RNA per SD of UBF (comparable to the 14% per SD in Paper III)
 sd_log_rna <- sd(log(rna_ubf$rna_mg))
