@@ -47,8 +47,7 @@ or flagged capillaries.
 
 **Design.** Each participant has three different samples: one baseline (randomised to the
 left or right leg, assumed equal for both legs) and one week-3 sample per leg. There are no
-technical replicates. The sample suffix (e.g. 26.3) is an identifier added at import into
-`reliefdata` and says nothing about time or leg; always use the `time` and `leg` columns.
+technical replicates. The sample suffix (e.g. 26.3) is an identifier added from within-participant randomizing of timepoints, and says nothing about time or leg; always use the `time` and `leg` columns.
 A baseline can therefore be among the samples removed in Run C.
 
 ```{r}
@@ -70,17 +69,38 @@ participants <- reliefdata::relief_participants |>
   mutate(age_group = if_else(age < 40, "yng", "old")) |>
   select(participant, age, sex, allocation, age_group)
 
+# Sum the two c-Myc peaks per capillary (require both peaks present)
+# This will add a combination of high and low (cMyc_total), while keeping the two separate too
+cmyc_total <- west.dat |>
+  filter(protein %in% c("cMyc_high", "cMyc_low")) |>
+  mutate(across(c(area, corr.area), as.numeric)) |>
+  summarise(.by = c(participant, leg, sampleid, time, capillary, plate),
+            n_peaks   = n(),
+            area      = sum(area),
+            corr.area = sum(corr.area)) |>
+  filter(n_peaks == 2) |>
+  select(-n_peaks) |>
+  mutate(protein = "cMyc_total")
+
+west.dat <- west.dat |>
+  mutate(across(c(area, corr.area), as.numeric))
+
+west.dat <- bind_rows(west.dat, cmyc_total)
+
 # cMyc_low (~48 kDa) is not analysed: within-participant SD is ~0.91 on the log scale
 # (c-Myc high: 0.48) and no model fitted it reliably. Reported in the supplement.
-analysed_proteins <- c("UBF", "cMyc_high")
+analysed_proteins <- c("UBF", "cMyc_high", "cMyc_total")
 
 # Capillaries with a Compass warning, excluded in Runs C/C2 (matched on protein + plate + sample).
-# TODO: add the UBF and peak-fit warnings after checking them in Compass.
 flags <- tribble(
   ~protein,    ~plate, ~sampleid, ~warning,
   "cMyc_high", "P2",   "16.3",    "standards: low confidence",
   "cMyc_high", "P5",   "26.3",    "standards: low confidence"
 )
+
+flags <- bind_rows(flags,
+                   flags |> filter(protein == "cMyc_high") |> mutate(protein = "cMyc_total"))
+
 
 make_prot_dat <- function(prot, col = "corr.area", min_factor = 0, drop_flagged = FALSE) {
   stopifnot(prot %in% analysed_proteins)
@@ -114,10 +134,9 @@ make_prot_dat <- function(prot, col = "corr.area", min_factor = 0, drop_flagged 
            time = factor(time, levels = c("pre", "w3")))
 }
 
-# C2 exists for UBF only: for c-Myc high every sample below 0.4 is already removed by
-# C (factor cutoff or flag), so C2 would duplicate C.
+# C2 (cutoff 0.4) is run for every protein. It differs from C whenever a sample has an
+# unflagged norm_factor between 0.4 and 0.5 (UBF: 10 samples; c-Myc: 44.1 and 57.1).
 prot_runs <- expand_grid(protein = analysed_proteins, run = c("A", "B", "C", "C2", "D")) |>
-  filter(!(run == "C2" & protein == "cMyc_high")) |>
   mutate(data = pmap(list(protein, run), \(p, r)
            make_prot_dat(p,
                          col          = if (r == "B") "area" else "corr.area",
@@ -128,6 +147,15 @@ prot_runs <- expand_grid(protein = analysed_proteins, run = c("A", "B", "C", "C2
          sd_y   = map_dbl(data, \(d) sd(d$y)))
 
 prot_runs |> select(protein, run, n, mean_y, sd_y)
+
+west.dat |> count(protein)
+
+west.dat |> filter(protein == "cMyc_total") |>
+  count(participant, leg, time, sampleid, plate) |> count(n)
+
+west.dat <- west.dat |>
+  filter(protein != "cMyc_total") |>
+  bind_rows(cmyc_total)
 
 # Accessors, so nothing below depends on row position
 run_data <- function(p, r) prot_runs |> filter(protein == p, run == r) |> pull(data) |> pluck(1)
@@ -159,7 +187,8 @@ prot_runs |>
            area, corr.area, norm_factor, flagged) |>
   group_by(protein, participant, leg, time, sampleid) |>
   filter(n_distinct(run) == 1, run == "A") |>    # present in A, absent in C
-  ungroup()
+  ungroup() |> 
+  print(n = Inf)
 
 # 3. Participants left without a baseline or without both week-3 samples, per run.
 #    Report this next to the contrasts: a difference between A and C can come from
@@ -172,6 +201,47 @@ prot_runs |>
                      no_w3       = sum(n_w3 == 0)))) |>
   select(protein, run, n, cells) |>
   unnest(cells)
+
+# 4. Peak agreement diagnostic
+# n_both, n_high, n_low should all be 177. 
+# r_log is the correlation of the two peaks across samples on the log scale. A value near zero means the peaks mostly don't move together
+# low_share is the median fraction of the summed area that comes from the low peak. If it's around 0.4-0.5, the sum is a real mixture, as the first rows suggest.
+west.dat |>
+  filter(protein %in% c("cMyc_high", "cMyc_low")) |>
+  select(participant, leg, time, sampleid, plate, protein, corr.area) |>
+  pivot_wider(names_from = protein, values_from = corr.area) |>
+  summarise(n_both    = sum(!is.na(cMyc_high) & !is.na(cMyc_low)),
+            n_high    = sum(!is.na(cMyc_high)),
+            n_low     = sum(!is.na(cMyc_low)),
+            r_log     = cor(log(cMyc_high), log(cMyc_low), use = "complete.obs"),
+            low_share = median(cMyc_low / (cMyc_high + cMyc_low), na.rm = TRUE))
+# r_log = 0.67. I.e. the peaks track each other fairly well across the 177 samples, which fites on underlying c-Myc signal. It is not so high that the low peak is redundant, though. Some of the correlation will likely be loading and capillary effects shared by both peaks.
+# low_share = 0.35. So the low peak is a median of 35% if the summed area. The high peak dominates the sum, but the low peak still contributes a real third. So the total is not just the high peak, and it is not mostly the noisy low peak either.
+# So, combining high and low should be a defensible approach, but might be a good idea to justify it in the paper still. 
+
+# 5. Peak agreement within-participant
+# Compares each participant's week 3 change in the two peaks
+west.dat |>
+  filter(protein %in% c("cMyc_high", "cMyc_low")) |>
+  select(participant, leg, time, protein, corr.area) |>
+  mutate(y = log(corr.area)) |>
+  summarise(.by = c(participant, time, protein), y = mean(y)) |>
+  pivot_wider(names_from = time, values_from = y) |>
+  mutate(change = w3 - pre) |>
+  select(participant, protein, change) |>
+  pivot_wider(names_from = protein, values_from = change) |>
+  summarise(n = sum(!is.na(cMyc_high) & !is.na(cMyc_low)),
+            r_change = cor(cMyc_high, cMyc_low, use = "complete.obs"),
+            sd_high  = sd(cMyc_high, na.rm = TRUE),
+            sd_low   = sd(cMyc_low, na.rm = TRUE))
+# r_change = 0.12 with n = 59 is weak, with an uncertainty roughly at -0.14 to 0.37, so it cant rule out a moderate association, nor support one. 
+# It does not show that the peaks are different proteins. The week-3 changes are small compared with the measurement noise, so even two readouts of the same protein would show a low correlation of changes. This is a low-power check. The across-sample correlation (0.67) shows the peaks track in level, but the change check says that can't be taken as evidence they track in change.
+#It doesn't show the low peak is noisier. The SD of the change is smaller for the low peak (0.48) than for the high peak (0.60). That is a different quantity from the within-participant SD of 0.91 I cited earlier, which came from the earlier model fits, so don't treat the two as contradicting each other.
+
+# Therefore keeping c-Myc high peak as primary. It's already the established analysis, and the ~59 kDa band is the expected c-Myc size.
+# cMyc total will still be reported, but as a sensitivity analysis, with the agreement numbers (r = 0.67 across samples, r = 0.12 for change) given as the reason it isnt primary. 
+# If however the datasheet does support the ~48 kDa band as c-Myc, it would still be reasonable to use cmyc total as primary.
+
 
 ```
 
@@ -319,13 +389,22 @@ contr_all |>
   pivot_wider(names_from = run, values_from = est) |>
   arrange(protein, hypothesis)
 
+contr_all |>
+  select(protein, hypothesis, run, pct, credible) |>
+  left_join(contr_all |> filter(run == "A") |>
+              select(protein, hypothesis, pct_A = pct, cred_A = credible),
+            by = c("protein", "hypothesis")) |>
+  filter(run != "A") |>
+  summarise(.by = c(protein, run),
+            max_abs_diff   = max(abs(pct - pct_A)),
+            n_cred_changed = sum(credible != cred_A),
+            changed        = paste(hypothesis[credible != cred_A], collapse = ", "))
+
 ```
 
 #### Results, models check
 
-Sensitivity analyses (protein). The primary analysis used log-transformed Compass-corrected area (corr.area; Run A). To assess dependence on the normalisation and on technical quality, models were refitted using uncorrected area (B), excluding capillaries with a normalisation factor < 0.5 or a Compass warning (C; for UBF also with the stricter cutoff 0.4, C2), and with a random plate intercept (D). All models used the same specification and priors as the primary analysis, and all fits showed no divergent transitions (max R̂ ≤ 1.01, min ESS = 1,588). For c-Myc (high), estimates were nearly identical across runs (all within a few percentage points), and the credible findings (a decrease in the control group and a difference between older intervention and control adults) were unchanged. For UBF, no intervention-group change or group comparison reached credibility in any run; the control-group increase had an interval including zero in the primary analysis and excluding zero in runs B, C and C2.
-
-So the primary analysis is A, with B, C/C2 and D as sensitivity.
+Sensitivity analyses (protein). The primary analysis used log-transformed Compass-corrected area (corr.area; Run A). To assess dependence on the normalisation and on technical quality, models were refitted using uncorrected area (B), excluding capillaries with a normalisation factor < 0.5 or a Compass warning (C), with the less strict cutoff 0.4 (C2), and with a random plate intercept (D). All models used the same specification and priors as the primary analysis, and all fits showed no divergent transitions (max R̂ ≤ 1.01, min ESS = 1,671). For c-Myc (high peak), the credible findings (increases in older adults in the intervention group, particularly with moderate volume, a decrease in the control group, and a difference between older intervention and control adults) were unchanged in every run. Estimates differed from the primary analysis by at most 9–16 percentage points in runs C, C2 and D, and by up to 35 percentage points without normalisation (B), where the increase in young adults after moderate-volume training and the moderate-versus-low difference in young adults also became credible. For UBF, no intervention-group change or group comparison reached credibility in any run, except the pooled increase in young adults in C2 (its interval just included zero in the primary analysis), and estimates differed by at most 7–14 percentage points. The sum of the high and low c-Myc peaks (c-Myc total) gave the same credible findings as the high peak in every run, with differences from the primary analysis of at most 9 percentage points in C, C2 and D and 31 in B.
 
 #### Primary results (Run A)
 
@@ -366,6 +445,7 @@ save_contrast <- function(p, file) {
 }
 save_contrast("UBF",       "data/data-gen/contrast_ubf.rds")
 save_contrast("cMyc_high", "data/data-gen/contrast_cmyc_high.rds")
+save_contrast("cMyc_total", "data/data-gen/contrast_cmyc_total.rds")
 
 # Predictions for the figures: population-level (re_formula = NA) per treatment group, sex
 # and time, back-transformed to corrected-area units with this fit's own mean_y and sd_y.
@@ -389,6 +469,7 @@ make_pred <- function(p, ndraws = brms::ndraws(run_fit(p, "A"))) {
 
 pred_ubf        <- make_pred("UBF")
 pred_cmyc_high  <- make_pred("cMyc_high")
+pred_cmyc_total <- make_pred("cMyc_total")
 
 # Sanity check: values should be on the scale of the raw corrected areas
 bind_rows(UBF = pred_ubf, cMyc_high = pred_cmyc_high, .id = "protein") |> 
@@ -398,15 +479,24 @@ prot_runs |> filter(run == "A") |>
 
 saveRDS(pred_ubf,       "data/data-gen/pred_ubf.rds")
 saveRDS(pred_cmyc_high, "data/data-gen/pred_cmyc_high.rds")
+saveRDS(pred_cmyc_total, "data/data-gen/pred_cmyc_total.rds")
 ```
 
 #### Main results
 
 _UBF_
-Older adults in the intervention group (averaged across volume conditions) tended to increase UBF by week 3 (20.2%, 95% CI [−5.6%, 50.3%], P(>0) = 93.2%, @fig-protein-rna A), as did the control group (26.9%, 95% CI [−4.8%, 65.0%], P(>0) = 95.0%), with no evidence of a difference between them (−3.5%, 95% CI [−33.7%, 36.0%], P(<0) = 61.6%). Young adults also tended to increase UBF (17.2%, 95% CI [−6.6%, 44.2%], P(>0) = 91.6%), with no evidence of a difference from older adults (−1.1%, 95% CI [−29.0%, 34.8%], P(<0) = 56.0%). There was no evidence of an effect of training volume in young (3.9%, 95% CI [−34.0%, 56.6%], P(>0) = 52.4%) or older adults (−10.1%, 95% CI [−45.6%, 40.9%], P(<0) = 72.1%), or that the volume effect differed between age groups (22.4%, 95% CI [−39.3%, 117.1%], P(>0) = 68.1%; @tbl-protein-rna).
+Older adults in the intervention group (averaged across volume conditions) tended to increase UBF by week 3 (20.4%, 95% CI [−0.8%, 44.8%], P(>0) = 97.1%, @fig-protein-rna A), and the control group showed weak evidence of an increase (25.4%, 95% CI [−13.6%, 74.8%], P(>0) = 87.9%), with no evidence of a difference between them (−0.8%, 95% CI [−34.9%, 45.0%], P(<0) = 55.4%). Young adults also tended to increase UBF (24.5%, 95% CI [−0.1%, 53.7%], P(>0) = 97.5%), with no evidence of a difference from older adults (4.4%, 95% CI [−22.4%, 37.4%], P(>0) = 58.9%). Moderate-volume training tended to increase UBF in both older (30.1%, 95% CI [−3.2%, 71.2%], P(>0) = 95.8%) and young adults (38.8%, 95% CI [−4.5%, 94.8%], P(>0) = 95.6%), with weak evidence of an increase with low volume (12.6% and 13.3%). There was weak evidence of a larger increase with moderate than low volume in both young (24.9%, 95% CI [−22.4%, 91.5%], P(>0) = 80.2%) and older adults (17.6%, 95% CI [−22.1%, 70.6%], P(>0) = 76.0%), and no evidence that the volume effect differed between age groups (10.4%, 95% CI [−41.5%, 91.5%], P(>0) = 57.0%; @tbl-protein-rna).
 
 _c-Myc High Peak_
-c-Myc (high peak, @fig-protein-rna B) decreased in the control group by week 3 (−35.6%, 95% CI [−55.2%, −9.9%]). Older adults in the intervention group (averaged across volume conditions) tended to increase c-Myc (26.6%, 95% CI [−6.4%, 66.5%], P(>0) = 93.7%), and their change was greater than that of the control group (103.1%, 95% CI [23.9%, 209.6%]), a difference driven by the decrease in the control group. Young adults showed weak evidence of an increase (19.4%, 95% CI [−9.7%, 54.7%], P(>0) = 88.8%), with no evidence of a difference from older adults (−3.6%, 95% CI [−35.9%, 39.9%], P(<0) = 61.4%). Moderate-volume training tended to increase c-Myc in both older (46.9%, 95% CI [−5.8%, 116.7%], P(>0) = 95.5%) and young adults (40.2%, 95% CI [−9.5%, 106.6%], P(>0) = 93.3%), with no evidence of a change with low volume (11.6% and 3.9%). There was weak evidence of a larger increase with moderate than low volume in both older (37.7%, 95% CI [−27.6%, 137.8%], P(>0) = 81.8%) and young adults (40.1%, 95% CI [−24.5%, 136.9%], P(>0) = 85.1%), and no evidence that this differed between age groups (11.6%, 95% CI [−55.0%, 135.2%], P(>0) = 51.7%; @tbl-protein-rna).
+c-Myc (high peak, @fig-protein-rna B) decreased in the control group by week 3 (−41.7%, 95% CI [−60.6%, −16.3%]). Older adults in the intervention group (averaged across volume conditions) increased c-Myc (35.8%, 95% CI [10.6%, 64.9%]), and their change was greater than that of the control group (141.4%, 95% CI [53.1%, 260.9%]). Young adults tended to increase c-Myc (18.2%, 95% CI [−7.3%, 48.2%], P(>0) = 91.2%), with weak evidence of a smaller change than in older adults (−12.0%, 95% CI [−36.3%, 18.1%], P(<0) = 81.3%). Moderate-volume training increased c-Myc in older adults (52.1%, 95% CI [9.5%, 105.4%]) and tended to do so in young adults (38.6%, 95% CI [−9.0%, 100.0%], P(>0) = 93.5%). With low volume, older adults tended to increase c-Myc (22.6%, 95% CI [−7.1%, 59.3%], P(>0) = 92.3%), with no evidence of a change in young adults (2.4%). There was weak evidence of a larger increase with moderate than low volume in both older (26.5%, 95% CI [−19.3%, 89.8%], P(>0) = 83.5%) and young adults (38.1%, 95% CI [−18.3%, 117.6%], P(>0) = 87.7%), and no evidence that this differed between age groups (14.4%, 95% CI [−44.1%, 108.2%], P(>0) = 59.7%; @tbl-protein-rna).
+
+<!-- 
+Add cmyc total data here when discussed with Daniel, main points below:
+- Datasheet: Does the manufacturer say that the ~48 kDa is c-Myc?
+- Agreement: r = 0.67 across samples but only 0.12 for week-3 change, and the low peak is about 35% of the summed area.
+- Results: the credible findings are identical for the two versions. the total gives a weaker young-adult response (+8.1% against +18.2%) and narrower intervals.
+- Sensitivity: if the total becomes primary, run B model (no normalisation) is where it is least stable, as for the high peak
+-->
 
 #### RNA/UBF correlation
 
@@ -526,20 +616,13 @@ saveRDS(rna_ubf_slopes, "data/data-gen/rna_ubf_slopes_by_time.rds")
 
 ## Results
 
-At the time point Stian asked about, week 3, there's no association.
+At the time point Stian asked about, week 3, there's no association, and the baseline association has also disappeared with the added biopsies.
 
-- Baseline: 0.13 SD per SD (95% CrI −0.11 to 0.36), P(>0) = 86%, so weak evidence of a positive association. That's about 2.6% more total RNA per SD of UBF. 28 participants, one sample each.
-- Week 3: 0.03 SD per SD (−0.20 to 0.25), P(>0) = 60%, so no evidence. That's about 0.6% per SD. 54 samples from 27 participants.
-- Week 3 vs. baseline: −0.10 (−0.38 to 0.17), P(<0) = 76%, so weak evidence that the association was weaker after training.
+- Baseline: 0.05 SD per SD (95% CrI −0.13 to 0.24), P(>0) = 71%, so no evidence of an association. That's about 1.2% more total RNA per SD of UBF (−2.9% to 5.4%). 57 participants, one sample each.
+- Week 3: −0.03 SD per SD (−0.23 to 0.18), P(<0) = 61%, so no evidence. That's about −0.6% per SD (−5.0% to 4.0%). 112 samples from 56 participants.
+- Week 3 vs. baseline: −0.08 (−0.32 to 0.16), P(<0) = 74%, so no evidence that the association differed after training.
 
-The pooled estimate the initial analysis (0.08) was an average of a weakly positive baseline and a flat week 3. Splitting by time point shows the week-3 association, after six sessions, is essentially zero. That's a cleaner answer to the question, and it fits the discussion that UBF behaved like a marker of time rather than of training in Paper II. It also sharpens the contrast with the glucose study, where total RNA was 14% higher per SD of UBF after five sessions. Here, at a comparable point in training (six sessions), it was 0.6%. The population difference, the method (trad western blot vs. jess automated) and the total-vs-phosphoryalted argument in the discussion all still apply. Now the difference rests on the comparable time point, not on an average over baseline and training.
-
-Text for the thesis/paper results:
-Total RNA and UBF were not associated after three weeks of training (0.03 SD per SD of UBF, 95% CrI −0.20 to 0.25, P(>0) = 60%), and there was only weak evidence of an association at baseline (0.13 SD per SD, 95% CrI −0.11 to 0.36, P(>0) = 86%; Paper II).
-
-Text to add to the discussion, where it currently says "the association between UBF and total RNA was weak (0.08 SD per SD, 80% probability of positive association)", change it to the week-3 estimate, which is now the relevant comparison with Paper III:
-
-…the association between UBF and total RNA was absent after three weeks of training (0.03 SD per SD, P(>0) = 60%), compared with 14% higher total RNA per SD of UBF after five sessions in Paper III.
+The pooled estimate (0.02 SD per SD, 95% CrI −0.13 to 0.17, P(>0) = 60%) now agrees with both time points: the association is essentially zero at baseline and after six sessions. Before the extra biopsies, the pooled estimate (0.08) was an average of a weakly positive baseline and a flat week 3, so splitting by time point mattered. Now it doesn't change the answer. The week-3 estimate is still the relevant one for the comparison with the glucose study, where total RNA was 14% higher per SD of UBF after five sessions. Here, at a comparable point in training (six sessions), it was −0.6%, and the upper limit of the interval (4.0%) is well below 14%. The population difference, the method (trad western blot vs. jess automated) and the total-vs-phosphoryalted argument in the discussion all still apply. The difference rests on the comparable time point, not on an average over baseline and training.
 
 
 
